@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 data/obs.json
 data/daily.json
+# series horarias: van en las ramas hourly-hist y hourly, no en main
+data/hourly/*.bin
+data/hourly/recent/

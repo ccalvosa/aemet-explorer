@@ -15,7 +15,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/style.css?v=46">
+<link rel="stylesheet" href="css/style.css?v=47">
 <script src="https://cdn.plot.ly/plotly-2.32.0.min.js" charset="utf-8"></script>
 </head>
 <body>
@@ -121,6 +121,7 @@
       <button class="tab" data-tab="dia"><span class="ico">🔎</span>Un día cualquiera</button>
       <button class="tab active" data-tab="anio"><span class="ico">📅</span>Año en curso</button>
       <button class="tab" data-tab="calendario"><span class="ico">🗓️</span>Calendario</button>
+      <button class="tab" data-tab="horario"><span class="ico">🕐</span>Datos horarios</button>
 
       <div class="nav-group">Tendencias</div>
       <button class="tab" data-tab="evolucion"><span class="ico">📈</span>Evolución</button>
@@ -270,6 +271,166 @@
         <div id="plot-dia-mesanios" class="plot plot-half"></div>
       </div>
       <p id="dia-note" class="note"></p>
+    </section>
+
+    <!-- ---- TAB: DATOS HORARIOS ---- -->
+    <section id="panel-horario" class="panel card" hidden>
+      <header class="panel-head"><h2>Datos horarios</h2><p>La estación hora a hora: cualquier día con su temperatura, lluvia, humedad, viento y presión; el ciclo diario de cada mes, las horas por encima de un umbral, la rosa de vientos y la intensidad de la lluvia.</p></header>
+      <p id="ho-info" class="live-status"></p>
+      <div class="seg seg-lg" id="ho-view">
+        <button data-view="dias" class="on">🕐 Hora a hora</button>
+        <button data-view="ciclo">🌗 Ciclo diario</button>
+        <button data-view="umbral">🌡️ Horas de calor y frío</button>
+        <button data-view="viento">🧭 Rosa de vientos</button>
+        <button data-view="lluvia">🌧️ Intensidad de lluvia</button>
+      </div>
+      <div class="controls">
+        <div class="control" data-views="dias">
+          <label class="field-label" for="ho-date">Desde el día</label>
+          <div class="inline day-nav">
+            <button class="icon-btn sm" id="ho-prev" title="Retroceder">‹</button>
+            <input type="date" id="ho-date" class="mono">
+            <button class="icon-btn sm" id="ho-next" title="Avanzar">›</button>
+          </div>
+        </div>
+        <div class="control" data-views="dias">
+          <label class="field-label" for="ho-span">Días</label>
+          <select id="ho-span">
+            <option value="1">1 día</option>
+            <option value="2">2 días</option>
+            <option value="3" selected>3 días</option>
+            <option value="7">7 días</option>
+            <option value="14">14 días</option>
+            <option value="31">31 días</option>
+          </select>
+        </div>
+        <div class="control" data-views="dias">
+          <label class="field-label" for="ho-tz">Horas en</label>
+          <select id="ho-tz">
+            <option value="local" selected>hora oficial</option>
+            <option value="utc">UTC</option>
+          </select>
+        </div>
+        <div class="control" data-views="dias">
+          <span class="field-label">&nbsp;</span>
+          <button class="link-btn" id="ho-last">Ir a los últimos días</button>
+        </div>
+
+        <div class="control" data-views="ciclo">
+          <label class="field-label" for="ho-cvar">Variable</label>
+          <select id="ho-cvar">
+            <option value="t" selected>Temperatura</option>
+            <option value="h">Humedad relativa</option>
+            <option value="vv">Viento medio</option>
+            <option value="q">Presión en la estación</option>
+            <option value="n">Nubosidad</option>
+            <option value="v">Visibilidad</option>
+            <option value="pf">Frecuencia de lluvia (% de horas)</option>
+            <option value="pi">Intensidad de la lluvia (mm/h)</option>
+          </select>
+        </div>
+        <div class="control" data-views="ciclo">
+          <label class="field-label" for="ho-cmonth">Mes de las curvas</label>
+          <select id="ho-cmonth">
+            <option value="1">Enero</option><option value="2">Febrero</option><option value="3">Marzo</option>
+            <option value="4">Abril</option><option value="5">Mayo</option><option value="6">Junio</option>
+            <option value="7">Julio</option><option value="8">Agosto</option><option value="9">Septiembre</option>
+            <option value="10">Octubre</option><option value="11">Noviembre</option><option value="12">Diciembre</option>
+          </select>
+        </div>
+
+        <div class="control" data-views="umbral">
+          <label class="field-label" for="ho-uvar">Variable</label>
+          <select id="ho-uvar">
+            <option value="t" selected>Temperatura (°C)</option>
+            <option value="vv">Viento medio (km/h)</option>
+            <option value="h">Humedad relativa (%)</option>
+            <option value="v">Visibilidad (km)</option>
+            <option value="p">Precipitación (mm/h)</option>
+          </select>
+        </div>
+        <div class="control" data-views="umbral">
+          <label class="field-label" for="ho-uval">Condición</label>
+          <div class="inline">
+            <select id="ho-uop">
+              <option value="ge" selected>≥</option>
+              <option value="le">≤</option>
+            </select>
+            <input type="number" id="ho-uval" class="num" value="35" step="1" style="width:5.5rem">
+          </div>
+        </div>
+
+        <div class="control" data-views="umbral viento lluvia">
+          <label class="field-label" for="ho-per">Período del año</label>
+          <select id="ho-per">
+            <option value="anio" selected>Año completo</option>
+            <optgroup label="Estaciones">
+              <option value="DJF">Invierno (dic–feb)</option>
+              <option value="MAM">Primavera (mar–may)</option>
+              <option value="JJA">Verano (jun–ago)</option>
+              <option value="SON">Otoño (sep–nov)</option>
+            </optgroup>
+            <optgroup label="Meses">
+              <option value="m1">Enero</option><option value="m2">Febrero</option><option value="m3">Marzo</option>
+              <option value="m4">Abril</option><option value="m5">Mayo</option><option value="m6">Junio</option>
+              <option value="m7">Julio</option><option value="m8">Agosto</option><option value="m9">Septiembre</option>
+              <option value="m10">Octubre</option><option value="m11">Noviembre</option><option value="m12">Diciembre</option>
+            </optgroup>
+          </select>
+        </div>
+        <div class="control" data-views="viento">
+          <label class="field-label" for="ho-whr">Horas (UTC)</label>
+          <select id="ho-whr">
+            <option value="all" selected>Todas</option>
+            <option value="day">De día (10–17 UTC)</option>
+            <option value="night">De noche (22–05 UTC)</option>
+          </select>
+        </div>
+        <div class="control" data-views="ciclo viento lluvia">
+          <label class="field-label" for="ho-y1">Años</label>
+          <div class="inline">
+            <input type="number" id="ho-y1" class="num" min="1900" max="2100" style="width:5.5rem">
+            <span class="sep">→</span>
+            <input type="number" id="ho-y2" class="num" min="1900" max="2100" style="width:5.5rem">
+          </div>
+        </div>
+      </div>
+
+      <div class="ho-sub" data-view="dias">
+        <div id="ho-tiles" class="rec-grid day-grid"></div>
+        <div id="plot-ho-dias" class="plot"></div>
+      </div>
+      <div class="ho-sub" data-view="ciclo" hidden>
+        <div id="plot-ho-ciclo" class="plot"></div>
+        <h3 class="block-title" id="ho-ciclo-dec-t">El ciclo diario, década a década</h3>
+        <div id="plot-ho-ciclo-dec" class="plot plot-half"></div>
+      </div>
+      <div class="ho-sub" data-view="umbral" hidden>
+        <p id="ho-u-answer" class="answer"></p>
+        <div id="plot-ho-umbral" class="plot plot-half"></div>
+        <h3 class="block-title">¿En qué meses y a qué horas?</h3>
+        <div class="split split-even">
+          <div id="plot-ho-umbral-mes" class="plot plot-half"></div>
+          <div id="plot-ho-umbral-hora" class="plot plot-half"></div>
+        </div>
+      </div>
+      <div class="ho-sub" data-view="viento" hidden>
+        <div class="split split-even">
+          <div id="plot-ho-rosa" class="plot"></div>
+          <div id="plot-ho-rosa-hora" class="plot"></div>
+        </div>
+      </div>
+      <div class="ho-sub" data-view="lluvia" hidden>
+        <div id="plot-ho-rx1h" class="plot plot-half"></div>
+        <div class="split split-even">
+          <div id="plot-ho-lluvia-hora" class="plot plot-half"></div>
+          <div>
+            <h3 class="block-title">Las horas más lluviosas</h3>
+            <div class="table-wrap"><table id="ho-top" class="data-table"><thead></thead><tbody></tbody></table></div>
+          </div>
+        </div>
+      </div>
+      <p id="ho-note" class="note"></p>
     </section>
 
     <!-- ---- TAB: AÑO EN CURSO ---- -->
@@ -936,6 +1097,6 @@
   <span>Hecho por <a href="https://x.com/MeteoZGZ" target="_blank" rel="noopener">@MeteoZGZ</a></span>
 </footer>
 
-<script src="js/app.js?v=46"></script>
+<script src="js/app.js?v=47"></script>
 </body>
 </html>

@@ -1,0 +1,68 @@
+name: update-hourly
+
+# Datos horarios recientes (BNDC) de cada estación para la pestaña «Horario».
+# El histórico está en main (data/hourly/*.bin, generado a mano con build_hourly.py);
+# aquí se descarga cada día la parte posterior a ese histórico y se publica en la rama
+# «hourly», que siempre tiene un único commit (push forzado) para no llenar el historial.
+# La web lee https://raw.githubusercontent.com/<repo>/hourly/{id}.bin
+# Es una petición por estación (~920): tarda alrededor de una hora.
+
+on:
+  schedule:
+    - cron: "30 7 * * *"   # AEMET publica el horario una vez al día, con ~4 días de retraso
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-hourly
+  cancel-in-progress: false
+
+jobs:
+  hourly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts
+            data/hourly/index.json
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests
+
+      - name: Recuperar la ventana anterior
+        run: |
+          mkdir -p prev
+          if git fetch --depth=1 origin hourly 2>/dev/null; then
+            git archive FETCH_HEAD | tar -x -C prev
+          fi
+          ls prev | wc -l
+
+      - name: Descargar los datos horarios recientes
+        env:
+          AEMET_API_KEY: ${{ secrets.AEMET_API_KEY }}
+        run: |
+          python scripts/update_hourly.py --index data/hourly/index.json \
+            --previous-dir prev --output-dir out --max-minutes 300
+
+      - name: Publicar en la rama hourly
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [ -f out/index.json ] || { echo "Sin datos nuevos."; exit 0; }
+          cd out
+          git init -q
+          git config user.name "aemet-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout -q -b hourly
+          git add .
+          git commit -q -m "hourly: ventana reciente de datos horarios [bot]"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" hourly

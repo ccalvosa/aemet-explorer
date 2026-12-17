@@ -438,6 +438,10 @@ function showApp() {
   document.querySelectorAll(".tab").forEach((b) => {
     b.disabled = !state.station && !NO_STATION_TABS.has(b.dataset.tab);
     b.title = b.disabled ? "Elige antes una estación" : "";
+    if (b.dataset.tab === "horario" && state.station && !hasHourly(state.station.json.id)) {
+      b.disabled = true;
+      b.title = "Esta estación no tiene datos horarios";
+    }
   });
 }
 
@@ -464,7 +468,9 @@ async function selectStation(id, tab) {
   renderPlate();
   renderEphemeris();
   populateYearSelects();
-  activateTab(tab && $(`panel-${tab}`) ? tab : currentTab());
+  let next = tab && $(`panel-${tab}`) ? tab : currentTab();
+  if (next === "horario" && !hasHourly(id)) next = "anio";
+  activateTab(next);
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
@@ -4479,6 +4485,747 @@ async function exportActivePanel(opts = {}) {
 }
 
 // ==========================================================
+// PRODUCTO: Datos horarios
+// ==========================================================
+// Catálogo en data/hourly/index.json (main). Las series no caben en Pages: el
+// histórico está en la rama «hourly-hist» (build_hourly.py + publish_hourly_hist.sh,
+// a mano) y la ventana reciente en la rama «hourly» (update_hourly.py, cada día).
+// En local se leen de data/hourly/. Formato en scripts/hourly_format.py. Horas en UTC.
+
+const HOURLY_RAW = "https://raw.githubusercontent.com/ccalvosa/aemet-explorer";
+const MS_HOUR = 3600000;
+const HV = {
+  t: { label: "Temperatura", unit: "°C", d: 1 },
+  p: { label: "Precipitación", unit: "mm/h", d: 1 },
+  vv: { label: "Viento medio", unit: "km/h", d: 0 },
+  q: { label: "Presión en la estación", unit: "hPa", d: 1 },
+  h: { label: "Humedad relativa", unit: "%", d: 0 },
+  n: { label: "Nubosidad", unit: "octavos", d: 1 },
+  v: { label: "Visibilidad", unit: "km", d: 1 },
+  pf: { label: "Frecuencia de lluvia", unit: "% de horas", d: 1 },
+  pi: { label: "Intensidad de la lluvia", unit: "mm/h", d: 2 },
+};
+const HO_THR_DEFAULT = { t: ["ge", 35], vv: ["ge", 40], h: ["le", 20], v: ["le", 1], p: ["ge", 10] };
+const fmtN = (x, d = 1) => x.toFixed(d).replace(".", ",").replace("-", "−");
+
+function loadHourlyIndex() {
+  if (!state.hourlyIndexP) {
+    state.hourlyIndexP = fetch(`${DATA_URL}/hourly/index.json`)
+      .then((r) => (r.ok ? r.json() : null)).catch(() => null)
+      .then((j) => { state.hourlyIndex = j; return j; });
+  }
+  return state.hourlyIndexP;
+}
+const hasHourly = (id) => !!(state.hourlyIndex && state.hourlyIndex.stations[id]);
+
+async function gunzipIfNeeded(u8) {
+  if (u8[0] !== 0x1f || u8[1] !== 0x8b) return u8;
+  const s = new Blob([u8]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
+
+/** Fichero binario horario → { t0 (ms UTC), n, data: {var: Float32Array, NaN = sin dato} }. */
+function parseHourlyBin(u8) {
+  if (u8[0] !== 65 || u8[1] !== 69 || u8[2] !== 72 || u8[3] !== 49) throw new Error("no es un fichero horario");
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const hl = dv.getUint32(4, true);
+  const head = JSON.parse(new TextDecoder().decode(u8.subarray(8, 8 + hl)));
+  const data = {};
+  let off = 8 + hl;
+  for (const v of head.vars) {
+    const sc = head.scale[v], out = new Float32Array(head.n);
+    for (let i = 0; i < head.n; i++) {
+      const x = dv.getInt16(off + 2 * i, true);
+      out[i] = x === -32768 ? NaN : x / sc;
+    }
+    data[v] = out;
+    off += 2 * head.n;
+  }
+  return { t0: Date.parse(`${head.start}:00:00Z`), n: head.n, data };
+}
+
+async function fetchHourlyBin(urls) {
+  for (const u of urls) {
+    try {
+      const r = await fetch(u);
+      if (!r.ok) continue;
+      return parseHourlyBin(await gunzipIfNeeded(new Uint8Array(await r.arrayBuffer())));
+    } catch (e) { console.warn(u, e); }
+  }
+  return null;
+}
+
+/** Une dos series horarias; donde B tiene dato, manda B. */
+function mergeHourly(A, B) {
+  if (!A || !B) return A || B;
+  const endA = A.t0 + (A.n - 1) * MS_HOUR, endB = B.t0 + (B.n - 1) * MS_HOUR;
+  const t0 = Math.min(A.t0, B.t0);
+  const n = Math.round((Math.max(endA, endB) - t0) / MS_HOUR) + 1;
+  const data = {};
+  for (const v of new Set([...Object.keys(A.data), ...Object.keys(B.data)])) {
+    const out = new Float32Array(n).fill(NaN);
+    for (const X of [A, B]) {
+      const a = X.data[v];
+      if (!a) continue;
+      const o = Math.round((X.t0 - t0) / MS_HOUR);
+      for (let i = 0; i < a.length; i++) if (!Number.isNaN(a[i])) out[o + i] = a[i];
+    }
+    data[v] = out;
+  }
+  return { t0, n, data };
+}
+
+async function loadHourly(id) {
+  if (state.hourly && state.hourly.id === id) return state.hourly;
+  if (state.hourlyLoading && state.hourlyLoading.id === id) return state.hourlyLoading.p;
+  const p = (async () => {
+    const local = ["localhost", "127.0.0.1", ""].includes(location.hostname);
+    const histRemote = `${HOURLY_RAW}/hourly-hist/${id}.bin?v=${encodeURIComponent(state.hourlyIndex.generated || "")}`;
+    const recRemote = `${HOURLY_RAW}/hourly/${id}.bin?t=${Math.floor(Date.now() / MS_HOUR)}`;
+    const histUrls = local ? [`${DATA_URL}/hourly/${id}.bin`, histRemote] : [histRemote];
+    const recUrls = local ? [`${DATA_URL}/hourly/recent/${id}.bin`, recRemote] : [recRemote];
+    const [hist, rec] = await Promise.all([fetchHourlyBin(histUrls), fetchHourlyBin(recUrls)]);
+    const H = mergeHourly(hist, rec);
+    if (!H) return null;
+    if (H.data.vv) H.data.vv = H.data.vv.map((x) => Math.round(x * 36) / 10);   // m/s → km/h
+    if (H.data.v) H.data.v = H.data.v.map((x) => x / 100);                        // dam → km
+    const n = H.n;
+    const yr = new Int16Array(n), mo = new Uint8Array(n), dy = new Uint8Array(n), hr = new Uint8Array(n);
+    for (let i = 0, ms = H.t0; i < n;) {
+      const d = new Date(ms);
+      const y = d.getUTCFullYear(), m = d.getUTCMonth() + 1, dd = d.getUTCDate();
+      for (let h = d.getUTCHours(); h < 24 && i < n; h++, i++) { yr[i] = y; mo[i] = m; dy[i] = dd; hr[i] = h; }
+      ms = Date.UTC(y, m - 1, dd + 1);
+    }
+    let first = n, last = -1;
+    for (const a of Object.values(H.data)) {
+      for (let i = 0; i < first; i++) if (!Number.isNaN(a[i])) { first = i; break; }
+      for (let i = n - 1; i > last; i--) if (!Number.isNaN(a[i])) { last = i; break; }
+    }
+    Object.assign(H, { id, yr, mo, dy, hr, first, last, vars: Object.keys(H.data),
+      histEnd: hist ? hist.t0 + (hist.n - 1) * MS_HOUR : null, recent: !!rec });
+    state.hourly = H;
+    return H;
+  })();
+  state.hourlyLoading = { id, p };
+  try { return await p; } finally { if (state.hourlyLoading && state.hourlyLoading.p === p) state.hourlyLoading = null; }
+}
+
+const hoIdx = (H, ms) => Math.round((ms - H.t0) / MS_HOUR);
+const hoMs = (H, i) => H.t0 + i * MS_HOUR;
+const hoDayLabel = (ms) => { const d = new Date(ms); return `${d.getUTCDate()} ${MESES[d.getUTCMonth() + 1]} ${d.getUTCFullYear()}`; };
+
+function hoMonths(per) {
+  if (per === "anio") return null;
+  if (SEASON_MONTHS[per]) return new Set(SEASON_MONTHS[per]);
+  return new Set([+per.slice(1)]);
+}
+
+/** Años elegidos en el panel (ajustados al registro). */
+function hoYears(H) {
+  const fy = H.yr[H.first], ly = H.yr[H.last];
+  let a = +$("ho-y1").value, b = +$("ho-y2").value;
+  if (!Number.isFinite(a) || a < fy) a = fy;
+  if (!Number.isFinite(b) || b > ly) b = ly;
+  if (a > b) [a, b] = [fy, ly];
+  return [a, b];
+}
+
+/** Intervalo de índices [i0, i1] de los años a..b. */
+function hoYearSpan(H, a, b) {
+  return [Math.max(0, hoIdx(H, Date.UTC(a, 0, 1))), Math.min(H.n - 1, hoIdx(H, Date.UTC(b + 1, 0, 1)) - 1)];
+}
+
+const HO_TZ_FMT = {};
+/** Texto de fecha-hora para el eje: UTC u hora oficial (Canarias para los indicativos C…). */
+function hoTimeStr(ms, id, mode) {
+  if (mode === "utc") return new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+  const tz = /^C/.test(id) ? "Atlantic/Canary" : "Europe/Madrid";
+  if (!HO_TZ_FMT[tz]) HO_TZ_FMT[tz] = new Intl.DateTimeFormat("en-GB", { timeZone: tz, year: "numeric", month: "2-digit",
+    day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const p = Object.fromEntries(HO_TZ_FMT[tz].formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
+}
+
+function hoLerpColor(c1, c2, f) {
+  const a = parseInt(c1.slice(1), 16), b = parseInt(c2.slice(1), 16);
+  const ch = (s) => Math.round(((a >> s) & 255) + (((b >> s) & 255) - ((a >> s) & 255)) * f);
+  return `rgb(${ch(16)},${ch(8)},${ch(0)})`;
+}
+
+async function runHorario() {
+  const S = state.station;
+  const id = S.json.id;
+  const view = state.hoView || "dias";
+  document.querySelectorAll("#panel-horario [data-views]").forEach((el) => {
+    el.hidden = !el.dataset.views.split(" ").includes(view);
+  });
+  document.querySelectorAll("#panel-horario .ho-sub").forEach((el) => { el.hidden = el.dataset.view !== view; });
+  if (!hasHourly(id)) {
+    $("ho-info").textContent = "";
+    document.querySelectorAll("#panel-horario .ho-sub").forEach((el) => { el.hidden = true; });
+    $("ho-note").textContent = "Esta estación no tiene datos horarios en AEMET OpenData.";
+    return;
+  }
+  let H = state.hourly && state.hourly.id === id ? state.hourly : null;
+  if (!H) {
+    $("ho-info").textContent = "Cargando los datos horarios…";
+    showLoader("Cargando datos horarios…");
+    try { H = await loadHourly(id); } catch (e) { console.error(e); } finally { hideLoader(); }
+    if (!state.station || state.station.json.id !== id || currentTab() !== "horario") return;
+    if (!H) {
+      $("ho-info").textContent = "";
+      $("ho-note").textContent = "No se pudieron cargar los datos horarios de esta estación.";
+      return;
+    }
+  }
+  if (state.hoFor !== id) {
+    state.hoFor = id;
+    const ly = H.yr[H.last], fy = H.yr[H.first];
+    $("ho-y1").value = Math.max(fy, ly - 29);
+    $("ho-y2").value = ly;
+    state.hoDate = null;
+  }
+  const names = H.vars.map((v) => HV[v] ? HV[v].label.toLowerCase() : null).filter(Boolean);
+  if (H.data.dv && !names.includes("dirección del viento")) names.splice(names.indexOf("viento medio") + 1, 0, "dirección");
+  $("ho-info").innerHTML = `Datos horarios del <b>${hoDayLabel(hoMs(H, H.first))}</b> al <b>${hoDayLabel(hoMs(H, H.last))}</b> ` +
+    `(hasta las ${String(H.hr[H.last]).padStart(2, "0")} UTC) · ${names.join(", ")}`;
+  try {
+    if (view === "dias") runHoDias(H);
+    else if (view === "ciclo") runHoCiclo(H);
+    else if (view === "umbral") runHoUmbral(H);
+    else if (view === "viento") runHoViento(H);
+    else runHoLluvia(H);
+  } catch (e) { console.error(e); }
+}
+
+// ---------- Hora a hora ----------
+
+function hoSetDate(iso) {
+  state.hoDate = iso;
+  runPanel("horario");
+}
+
+function hoShift(sign) {
+  if (!state.hoDate) return;
+  const span = +$("ho-span").value;
+  const d = new Date(Date.parse(`${state.hoDate}T00:00:00Z`) + sign * span * MS_DAY);
+  hoSetDate(d.toISOString().slice(0, 10));
+}
+
+function hoLastDate(H) {
+  const span = +$("ho-span").value;
+  const lastDay = Date.UTC(H.yr[H.last], H.mo[H.last] - 1, H.dy[H.last]);
+  return new Date(lastDay - (span - 1) * MS_DAY).toISOString().slice(0, 10);
+}
+
+function runHoDias(H) {
+  const id = H.id, name = state.station.json.name;
+  const span = +$("ho-span").value;
+  const tz = $("ho-tz").value;
+  if (!state.hoDate) state.hoDate = hoLastDate(H);
+  let d0 = Date.parse(`${state.hoDate}T00:00:00Z`);
+  const minD = Date.UTC(H.yr[H.first], H.mo[H.first] - 1, H.dy[H.first]);
+  const maxD = Date.UTC(H.yr[H.last], H.mo[H.last] - 1, H.dy[H.last]);
+  if (!Number.isFinite(d0)) d0 = maxD;
+  d0 = Math.min(Math.max(d0, minD), maxD);
+  state.hoDate = new Date(d0).toISOString().slice(0, 10);
+  $("ho-date").value = state.hoDate;
+  $("ho-date").min = new Date(minD).toISOString().slice(0, 10);
+  $("ho-date").max = new Date(maxD).toISOString().slice(0, 10);
+  const i0 = hoIdx(H, d0), i1 = Math.min(H.n - 1, i0 + 24 * span - 1);
+  const D = H.data;
+  const idxs = [];
+  for (let i = i0; i <= i1; i++) idxs.push(i);
+  const has = (v) => D[v] && idxs.some((i) => !Number.isNaN(D[v][i]));
+  const xs = idxs.map((i) => hoTimeStr(hoMs(H, i), id, tz));
+  const ser = (v) => idxs.map((i) => (Number.isNaN(D[v][i]) ? null : D[v][i]));
+  const tzTxt = tz === "utc" ? "UTC" : (/^C/.test(id) ? "hora oficial de Canarias" : "hora oficial peninsular");
+
+  // ---- fichas del período ----
+  const tiles = [];
+  const tile = (cls, label, val, unit, foot) =>
+    tiles.push(`<div class="rec-tile day-tile ${cls}"><div class="rl">${label}</div>` +
+      `<div class="rv">${val}<small>${val === "—" ? "" : ` ${unit}`}</small></div><div class="rd">${foot}</div></div>`);
+  const ext = (v, hi) => {
+    let best = null;
+    for (const i of idxs) {
+      const x = D[v] ? D[v][i] : NaN;
+      if (Number.isNaN(x)) continue;
+      if (best === null || (hi ? x > D[v][best] : x < D[v][best])) best = i;
+    }
+    return best;
+  };
+  const at = (i) => `${span > 1 ? `${H.dy[i]} ${MESES[H.mo[i]]}, ` : ""}${hoTimeStr(hoMs(H, i), id, tz).slice(11)}`;
+  const iTx = ext("t", true), iTn = ext("t", false);
+  tile("t-tmax", "Temperatura más alta", iTx !== null ? nf1(D.t[iTx]) : "—", "°C", iTx !== null ? at(iTx) : "sin datos");
+  tile("t-tmin", "Temperatura más baja", iTn !== null ? nf1(D.t[iTn]) : "—", "°C", iTn !== null ? at(iTn) : "sin datos");
+  if (D.p) {
+    let sum = 0, nP = 0;
+    for (const i of idxs) if (!Number.isNaN(D.p[i])) { sum += D.p[i]; nP++; }
+    const iPx = ext("p", true);
+    tile("t-prec", "Lluvia en el período", nP ? nf1(sum) : "—", "mm", nP ? `${nP} de ${idxs.length} horas con dato` : "sin datos");
+    tile("t-prec", "Más lluvia en una hora", iPx !== null && D.p[iPx] > 0 ? nf1(D.p[iPx]) : "—", "mm",
+      iPx !== null && D.p[iPx] > 0 ? `hasta las ${at(iPx)}` : "sin lluvia");
+  }
+  if (D.vv) {
+    const iW = ext("vv", true);
+    const dirTxt = iW !== null && D.dv && D.dv[iW] > 0 && D.dv[iW] <= 36 ? ` · del ${rumbo(D.dv[iW] * 10)}` : "";
+    tile("t-racha", "Viento medio más fuerte", iW !== null ? String(Math.round(D.vv[iW])) : "—", "km/h",
+      iW !== null ? `${at(iW)}${dirTxt}` : "sin datos");
+  }
+  if (D.h) {
+    const iH = ext("h", false);
+    tile("t-tmin", "Humedad más baja", iH !== null ? String(Math.round(D.h[iH])) : "—", "%", iH !== null ? at(iH) : "sin datos");
+  }
+  $("ho-tiles").innerHTML = tiles.join("");
+
+  // ---- banda climatológica de la temperatura: misma hora, ±7 días, período normal ----
+  const [refA, refB] = getRef();
+  const bLo = [], bMd = [], bHi = [];
+  if (D.t) {
+    for (let k = 0; k * 24 + i0 <= i1; k++) {
+      const dd = new Date(d0 + k * MS_DAY);
+      const pools = Array.from({ length: 24 }, () => []);
+      for (let y = refA; y <= refB; y++) {
+        const base = Date.UTC(y, dd.getUTCMonth(), dd.getUTCDate());
+        for (let o = -7; o <= 7; o++) {
+          const j0 = hoIdx(H, base + o * MS_DAY);
+          if (j0 < 0 || j0 + 23 >= H.n) continue;
+          for (let h = 0; h < 24; h++) { const x = D.t[j0 + h]; if (!Number.isNaN(x)) pools[h].push(x); }
+        }
+      }
+      for (let h = 0; h < 24 && k * 24 + h + i0 <= i1; h++) {
+        const s = pools[h].sort((a, b) => a - b);
+        const ok = s.length >= 60;
+        bLo.push(ok ? quantile(s, 0.1) : null); bMd.push(ok ? quantile(s, 0.5) : null); bHi.push(ok ? quantile(s, 0.9) : null);
+      }
+    }
+  }
+
+  const rows = [];
+  if (has("t")) rows.push({ key: "t", h: 0.4 });
+  if (has("p")) rows.push({ key: "p", h: 0.16 });
+  if (has("h")) rows.push({ key: "h", h: 0.16 });
+  if (has("vv")) rows.push({ key: "w", h: 0.2 });
+  if (has("q")) rows.push({ key: "q", h: 0.14 });
+  if (!rows.length) {
+    Plotly.purge("plot-ho-dias");
+    $("ho-note").textContent = "No hay datos horarios en estos días. Prueba con otra fecha o pulsa «Ir a los últimos días».";
+    return;
+  }
+  const gap = 0.05, tot = rows.reduce((t, r) => t + r.h, 0) + gap * (rows.length - 1);
+  const dTxt = span === 1 ? hoDayLabel(d0) : `${hoDayLabel(d0)} – ${hoDayLabel(d0 + (span - 1) * MS_DAY)}`;
+  const layout = baseLayout(`${name} · ${dTxt}`);
+  layout.margin = { l: 60, r: 55, t: 50, b: 40 };
+  layout.legend = { orientation: "h", y: -0.06 };
+  layout.hovermode = "x unified";
+  layout.annotations = [];
+  let top = 1;
+  rows.forEach((r, k) => {
+    const hgt = r.h / tot;
+    r.ya = k === 0 ? "y" : `y${k + 1}`;
+    r.yk = k === 0 ? "yaxis" : `yaxis${k + 1}`;
+    layout[r.yk] = { ...layout.yaxis, domain: [top - hgt, top], anchor: "x" };
+    top -= hgt + gap / tot;
+  });
+  layout.xaxis = { ...layout.xaxis, anchor: rows[rows.length - 1].ya, type: "date",
+    tickformat: span <= 3 ? "%H:%M\n%-d %b" : "%-d %b", title: { text: tzTxt, font: { size: 11, color: TH.muted } } };
+  const C = { t: VAR_COLORS.tmax, p: VAR_COLORS.prec, h: VAR_COLORS.tmin, w: VAR_COLORS.dtr };
+  const traces = [];
+  for (const r of rows) {
+    if (r.key === "t") {
+      layout[r.yk].ticksuffix = " °C";
+      if (bLo.some((x) => x !== null)) {
+        traces.push({ x: xs, y: bHi, yaxis: r.ya, mode: "lines", line: { width: 0 }, hoverinfo: "skip", showlegend: false });
+        traces.push({ x: xs, y: bLo, yaxis: r.ya, mode: "lines", line: { width: 0 }, fill: "tonexty", fillcolor: TH.band,
+          name: `P10–P90 ${refA}–${refB}`, hoverinfo: "skip" });
+        traces.push({ x: xs, y: bMd, yaxis: r.ya, mode: "lines", name: "mediana", line: { color: TH.muted, width: 1.2, dash: "dash" },
+          hovertemplate: "normal %{y:.1f} °C<extra></extra>" });
+      }
+      traces.push({ x: xs, y: ser("t"), yaxis: r.ya, mode: span <= 3 ? "lines+markers" : "lines", name: "temperatura",
+        line: { color: C.t, width: 2.2 }, marker: { size: 4 }, hovertemplate: "%{y:.1f} °C<extra></extra>" });
+      if (iTx !== null) layout.annotations.push({ x: hoTimeStr(hoMs(H, iTx), id, tz), y: D.t[iTx], yref: r.ya,
+        text: `${nf1(D.t[iTx])}°`, showarrow: false, yshift: 14, font: { color: C.t } });
+      if (iTn !== null) layout.annotations.push({ x: hoTimeStr(hoMs(H, iTn), id, tz), y: D.t[iTn], yref: r.ya,
+        text: `${nf1(D.t[iTn])}°`, showarrow: false, yshift: -14, font: { color: VAR_COLORS.tmin } });
+    } else if (r.key === "p") {
+      layout[r.yk].ticksuffix = " mm";
+      const py = ser("p");
+      layout[r.yk].range = [0, Math.max(2, ...py.filter((x) => x !== null)) * 1.15];
+      traces.push({ x: idxs.map((i) => hoTimeStr(hoMs(H, i) - MS_HOUR / 2, id, tz)), y: py, yaxis: r.ya, type: "bar",
+        name: "lluvia en la hora", width: MS_HOUR * 0.85, marker: { color: hexToRgba(C.p, 0.85) },
+        hovertemplate: "%{y:.1f} mm<extra></extra>" });
+    } else if (r.key === "h") {
+      layout[r.yk].ticksuffix = " %";
+      layout[r.yk].range = [0, 105];
+      traces.push({ x: xs, y: ser("h"), yaxis: r.ya, mode: "lines", name: "humedad", line: { color: C.h, width: 1.8 }, connectgaps: true,
+        hovertemplate: "%{y:.0f} %<extra></extra>" });
+    } else if (r.key === "w") {
+      layout[r.yk].ticksuffix = " km/h";
+      layout[r.yk].rangemode = "tozero";
+      traces.push({ x: xs, y: ser("vv"), yaxis: r.ya, mode: "lines", name: "viento medio", line: { color: hexToRgba(C.w, 0.7), width: 2 },
+        hovertemplate: "%{y:.0f} km/h<extra></extra>" });
+      if (D.dv) {
+        const step = span <= 3 ? 1 : span <= 7 ? 3 : 6;
+        const ak = idxs.filter((i) => H.hr[i] % step === 0 && !Number.isNaN(D.vv[i]) && D.dv[i] > 0 && D.dv[i] <= 36);
+        traces.push({ x: ak.map((i) => hoTimeStr(hoMs(H, i), id, tz)), y: ak.map((i) => D.vv[i]), yaxis: r.ya, mode: "markers",
+          name: "dirección", customdata: ak.map((i) => rumbo(D.dv[i] * 10)),
+          marker: { size: span <= 3 ? 11 : 9, symbol: "arrow", angle: ak.map((i) => (D.dv[i] * 10 + 180) % 360), color: C.w, line: { width: 0 } },
+          hovertemplate: "del %{customdata}<extra></extra>" });
+      }
+    } else if (r.key === "q") {
+      layout[r.yk].ticksuffix = " hPa";
+      // la presión suele venir solo en las horas sinópticas: puntos unidos
+      traces.push({ x: xs, y: ser("q"), yaxis: r.ya, mode: "lines+markers", connectgaps: true, name: "presión (estación)",
+        line: { color: TH.muted, width: 1.6 }, marker: { size: 4 },
+        hovertemplate: "%{y:.1f} hPa<extra></extra>" });
+    }
+  }
+  const div = $("plot-ho-dias");
+  div.style.height = `${240 + rows.length * 130}px`;
+  EXPORT_SIZES["plot-ho-dias"] = [1600, 560 + rows.length * 300];
+  Plotly.newPlot(div, traces, layout, PLOTLY_CFG);
+  $("ho-note").textContent = `Valores horarios de la base de datos climatológica de AEMET (precipitación: lo caído en la hora anterior). ` +
+    `La banda gris es el rango habitual (P10–P90) de la temperatura a esa hora en ${refA}–${refB}, con ±7 días.` +
+    (H.recent ? " Los últimos días llegan con unos 4 días de retraso." : "");
+}
+
+// ---------- Ciclo diario ----------
+
+const HO_SCALES = () => ({ t: TEMP_SCALE, pf: PREC_SCALE, pi: PREC_SCALE, vv: WIND_SCALE, h: "Blues", q: "Viridis", n: "Greys", v: "Cividis" });
+
+function hoCellValue(v, x) {
+  // devuelve [suma, cuenta] incrementales según la variable derivada
+  if (v === "pf") return [x >= 0.1 ? 100 : 0, 1];
+  if (v === "pi") return x >= 0.1 ? [x, 1] : [0, 0];
+  return [x, 1];
+}
+
+function runHoCiclo(H) {
+  const v = $("ho-cvar").value;
+  const base = v === "pf" || v === "pi" ? "p" : v;
+  const A = H.data[base];
+  const info = HV[v];
+  if (!A) { $("ho-note").textContent = `Esta estación no tiene datos de ${info.label.toLowerCase()}.`; return; }
+  const [y1, y2] = hoYears(H);
+  const [i0, i1] = hoYearSpan(H, y1, y2);
+  const sum = Array.from({ length: 12 }, () => new Float64Array(24)), cnt = Array.from({ length: 12 }, () => new Float64Array(24));
+  const nObs = Array.from({ length: 12 }, () => new Float64Array(24));
+  for (let i = i0; i <= i1; i++) {
+    const x = A[i];
+    if (Number.isNaN(x)) continue;
+    const m = H.mo[i] - 1, h = H.hr[i];
+    const [s, c] = hoCellValue(v, x);
+    sum[m][h] += s; cnt[m][h] += c; nObs[m][h]++;
+  }
+  const minObs = Math.max(20, (y2 - y1 + 1) * 5);
+  const z = sum.map((row, m) => Array.from(row, (s, h) => (nObs[m][h] >= minObs && cnt[m][h] ? s / cnt[m][h] : null)));
+  const hours = Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}h`);
+  const months = MESES_LARGO.slice(1).map(cap);
+  const layout = baseLayout(`${state.station.json.name} · ${info.label} según la hora y el mes · ${y1}–${y2}`);
+  layout.xaxis.title = { text: "hora UTC" };
+  layout.yaxis.autorange = "reversed";
+  layout.margin = { l: 95, r: 20, t: 44, b: 50 };
+  Plotly.newPlot("plot-ho-ciclo", [{
+    type: "heatmap", x: hours, y: months, z, colorscale: HO_SCALES()[v],
+    hovertemplate: `%{y} · %{x} UTC: %{z:.${info.d}f} ${info.unit}<extra></extra>`,
+    colorbar: { title: { text: info.unit, side: "right" }, thickness: 12, outlinewidth: 0 },
+  }], layout, PLOTLY_CFG);
+
+  // ---- curvas del mes elegido, década a década ----
+  const cm = +$("ho-cmonth").value;
+  const fy = H.yr[H.first], ly = H.yr[H.last];
+  const decs = [];
+  for (let d = Math.floor(fy / 10) * 10; d <= ly; d += 10) decs.push(d);
+  const curves = [];
+  for (const d of decs) {
+    const [j0, j1] = hoYearSpan(H, Math.max(d, fy), Math.min(d + 9, ly));
+    const s = new Float64Array(24), c = new Float64Array(24), o = new Float64Array(24);
+    for (let i = j0; i <= j1; i++) {
+      if (H.mo[i] !== cm) continue;
+      const x = A[i];
+      if (Number.isNaN(x)) continue;
+      const [ss, cc] = hoCellValue(v, x);
+      s[H.hr[i]] += ss; c[H.hr[i]] += cc; o[H.hr[i]]++;
+    }
+    const y = Array.from(s, (ss, h) => (o[h] >= 90 && c[h] ? ss / c[h] : null));
+    if (y.filter((q) => q !== null).length >= 18) curves.push({ d, y });
+  }
+  const traces = curves.map((c, k) => ({
+    x: hours, y: c.y, mode: "lines", name: `${c.d}s`,
+    line: { width: k === curves.length - 1 ? 3 : 1.8,
+      color: hoLerpColor(VAR_COLORS.tmin, VAR_COLORS.tmax, curves.length > 1 ? k / (curves.length - 1) : 1) },
+    hovertemplate: `%{x} UTC: %{y:.${info.d}f} ${info.unit}<extra>${c.d}s</extra>`,
+  }));
+  $("ho-ciclo-dec-t").textContent = `${cap(MESES_LARGO[cm])}: el ciclo diario, década a década`;
+  if (traces.length) {
+    const l2 = baseLayout(`${info.label} media de cada hora en ${MESES_LARGO[cm]}, por décadas`);
+    l2.xaxis.title = { text: "hora UTC" };
+    l2.yaxis.title = { text: info.unit };
+    l2.legend = { orientation: "h", y: -0.2 };
+    Plotly.newPlot("plot-ho-ciclo-dec", traces, l2, PLOTLY_CFG);
+  }
+  $("ho-note").textContent = `Media de cada hora (UTC; la hora oficial peninsular es +1 en invierno y +2 en verano) y cada mes en ${y1}–${y2}. ` +
+    (v === "pf" ? "Frecuencia: porcentaje de horas con al menos 0,1 mm. " : v === "pi" ? "Intensidad: lluvia media de las horas con al menos 0,1 mm. " : "") +
+    "Las curvas usan todas las décadas con datos suficientes.";
+}
+
+// ---------- Horas por encima o por debajo de un umbral ----------
+
+function runHoUmbral(H) {
+  const v = $("ho-uvar").value, op = $("ho-uop").value, thr = parseFloat($("ho-uval").value);
+  const A = H.data[v];
+  const info = v === "p" ? { label: "Precipitación", unit: "mm/h", d: 1 } : HV[v];
+  if (!A) { $("ho-note").textContent = `Esta estación no tiene datos de ${info.label.toLowerCase()}.`; return; }
+  if (!Number.isFinite(thr)) { $("ho-note").textContent = "Escribe un umbral."; return; }
+  const per = $("ho-per").value, months = hoMonths(per);
+  const hit = op === "ge" ? (x) => x >= thr : (x) => x <= thr;
+  const condTxt = `${info.label.toLowerCase()} ${op === "ge" ? "≥" : "≤"} ${fmtN(thr, Number.isInteger(thr) ? 0 : 1)} ${info.unit}`;
+  const fy = H.yr[H.first], ly = H.yr[H.last];
+  const byYear = new Map();   // y → {hits, valid, possible, mHits[12], mValid[12], hHits[24]}
+  for (let y = fy; y <= ly; y++) {
+    const possible = [];
+    for (let m = 1; m <= 12; m++) possible.push(!months || months.has(m) ? daysInMonth(y, m) * 24 : 0);
+    byYear.set(y, { hits: 0, valid: 0, possible, mHits: new Float64Array(12), mValid: new Float64Array(12), hHits: new Float64Array(24) });
+  }
+  for (let i = H.first; i <= H.last; i++) {
+    const m = H.mo[i];
+    if (months && !months.has(m)) continue;
+    const x = A[i];
+    if (Number.isNaN(x)) continue;
+    const Y = byYear.get(H.yr[i]);
+    Y.valid++; Y.mValid[m - 1]++;
+    if (hit(x)) { Y.hits++; Y.mHits[m - 1]++; Y.hHits[H.hr[i]]++; }
+  }
+  const years = [], counts = [], covs = [];
+  for (const [y, Y] of byYear) {
+    const pos = Y.possible.reduce((a, b) => a + b, 0);
+    const cov = pos ? Y.valid / pos : 0;
+    if (cov < 0.8) continue;
+    years.push(y); counts.push(Y.hits); covs.push(cov);
+  }
+  if (years.length < 3) {
+    $("ho-u-answer").textContent = "";
+    $("ho-note").textContent = `Hay muy pocos años con datos suficientes de ${info.label.toLowerCase()} en ${perLabel(per)}.`;
+    return;
+  }
+  const full = years.map((_, k) => covs[k] >= 0.98);
+  const traces = [{
+    x: years, y: counts, type: "bar", name: "horas",
+    marker: { color: full.map((f) => (f ? ACCENT : hexToRgba(TH.muted, 0.5))) },
+    customdata: covs.map((c) => Math.round(c * 100)),
+    hovertemplate: `%{x}: %{y} horas<br>datos del %{customdata} % de las horas<extra></extra>`,
+  }];
+  const ty = years.filter((_, k) => covs[k] >= 0.9), tc = counts.filter((_, k) => covs[k] >= 0.9);
+  const fit = ols(ty, tc);
+  if (fit && ty.length >= 10) {
+    traces.push({ x: [ty[0], ty[ty.length - 1]], y: [fit.a + fit.b * ty[0], fit.a + fit.b * ty[ty.length - 1]], mode: "lines",
+      name: `tendencia ${fit.b >= 0 ? "+" : "−"}${fmtN(Math.abs(fit.b * 10), 1)} h/década`,
+      line: { color: TH.fg, width: 1.5, dash: "dash" }, hoverinfo: "skip" });
+  }
+  const layout = baseLayout(`${state.station.json.name} · horas con ${condTxt} · ${perLabel(per)}`);
+  layout.yaxis.title = { text: "horas al año" };
+  layout.legend = { orientation: "h", y: -0.15 };
+  layout.bargap = 0.15;
+  Plotly.newPlot("plot-ho-umbral", traces, layout, PLOTLY_CFG);
+
+  // respuesta
+  const [refA, refB] = getRef();
+  const refK = years.map((y, k) => k).filter((k) => years[k] >= refA && years[k] <= refB && full[k]);
+  const refC = refK.map((k) => counts[k]);
+  const refTxt = refK.length ? `${years[refK[0]]}–${years[refK[refK.length - 1]]}` : `${refA}–${refB}`;
+  let kMax = 0;
+  counts.forEach((c, k) => { if (c > counts[kMax]) kMax = k; });
+  const kl = years.length - 1;
+  const parts = [`<b>${years[kl]}</b>: ${counts[kl]} horas con ${condTxt}${full[kl] ? "" : " (año con datos incompletos)"}.`];
+  if (refC.length >= 10) parts.push(`Lo normal en ${refTxt}: ${fmtN(mean(refC), 0)} horas al año.`);
+  if (counts[kMax] > 0) parts.push(`Máximo: <b>${counts[kMax]}</b> horas en ${years[kMax]}.`);
+  $("ho-u-answer").innerHTML = parts.join(" ");
+
+  // por meses y por horas: período normal frente a los 10 últimos años con datos
+  const recentYs = years.filter((_, k) => full[k]).slice(-10);
+  const groups = [
+    { name: `${refA}–${refB}`, ys: years.filter((y, k) => y >= refA && y <= refB && full[k]), color: TH.muted },
+    { name: recentYs.length ? `${recentYs[0]}–${recentYs[recentYs.length - 1]}` : "últimos años", ys: recentYs, color: ACCENT },
+  ].filter((g) => g.ys.length >= 3);
+  const mList = months ? [...months] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+  const tm = groups.map((g) => ({
+    x: mList.map((m) => cap(MESES[m])), type: "bar", name: g.name, marker: { color: g.color },
+    y: mList.map((m) => mean(g.ys.map((y) => byYear.get(y).mHits[m - 1]))),
+    hovertemplate: `%{x}: %{y:.1f} h/año<extra>${g.name}</extra>`,
+  }));
+  const l1 = baseLayout("Horas por año en cada mes");
+  l1.legend = { orientation: "h", y: -0.18 };
+  l1.yaxis.title = { text: "horas al año" };
+  if (tm.length) Plotly.newPlot("plot-ho-umbral-mes", tm, l1, PLOTLY_CFG);
+  const hours = Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}h`);
+  const th = groups.map((g) => ({
+    x: hours, type: "bar", name: g.name, marker: { color: g.color },
+    y: hours.map((_, h) => mean(g.ys.map((y) => byYear.get(y).hHits[h]))),
+    hovertemplate: `%{x} UTC: %{y:.1f} h/año<extra>${g.name}</extra>`,
+  }));
+  const l2 = baseLayout("Horas por año a cada hora del día (UTC)");
+  l2.legend = { orientation: "h", y: -0.18 };
+  l2.yaxis.title = { text: "horas al año" };
+  if (th.length) Plotly.newPlot("plot-ho-umbral-hora", th, l2, PLOTLY_CFG);
+  $("ho-note").textContent = `Solo años con datos en al menos el 80 % de las horas de ${perLabel(per)}; en gris, los que tienen huecos ` +
+    `(su cuenta se queda corta). La tendencia usa los años con datos en al menos el 90 % de las horas.`;
+}
+
+// ---------- Rosa de vientos ----------
+
+const HO_WIND_CLASSES = [[1, 10, "1–10"], [10, 20, "10–20"], [20, 30, "20–30"], [30, 40, "30–40"], [40, 50, "40–50"], [50, Infinity, "≥ 50"]];
+const HO_WIND_COLORS = ["#d0bfff", "#9775fa", "#7048e8", "#c2255c", "#862e3c", "#3b0a1a"];
+
+function runHoViento(H) {
+  const D = H.data;
+  if (!D.dv || !D.vv) { $("ho-note").textContent = "Esta estación no tiene datos horarios de viento."; return; }
+  const [y1, y2] = hoYears(H);
+  const [i0, i1] = hoYearSpan(H, y1, y2);
+  const per = $("ho-per").value, months = hoMonths(per), hsel = $("ho-whr").value;
+  const hourOk = hsel === "day" ? (h) => h >= 10 && h <= 17 : hsel === "night" ? (h) => h >= 22 || h <= 5 : () => true;
+  const freq = HO_WIND_CLASSES.map(() => new Float64Array(36));
+  const byHour = Array.from({ length: 36 }, () => new Float64Array(24)), hourTot = new Float64Array(24);
+  let total = 0, calm = 0, variable = 0, sumV = 0;
+  for (let i = i0; i <= i1; i++) {
+    if (months && !months.has(H.mo[i])) continue;
+    const d = D.dv[i], s = D.vv[i];
+    if (Number.isNaN(d) || Number.isNaN(s)) continue;
+    const h = H.hr[i];
+    if (d >= 1 && d <= 36 && s >= 1) { const sec = d % 36; byHour[sec][h]++; hourTot[h]++; }
+    if (!hourOk(h)) continue;
+    total++; sumV += s;
+    if (d === 0 || s < 1) { calm++; continue; }
+    if (d === 99) { variable++; continue; }
+    const sec = d % 36;   // 36 decenas = norte
+    const c = HO_WIND_CLASSES.findIndex(([a, b]) => s >= a && s < b);
+    if (c >= 0) freq[c][sec]++;
+  }
+  if (total < 500) { $("ho-note").textContent = "Hay muy pocos datos de viento para esta selección."; return; }
+  const theta = Array.from({ length: 36 }, (_, k) => k * 10);
+  const traces = HO_WIND_CLASSES.map(([, , lab], c) => ({
+    type: "barpolar", name: `${lab} km/h`, theta, r: Array.from(freq[c], (x) => (x / total) * 100),
+    marker: { color: HO_WIND_COLORS[c], line: { width: 0 } },
+    customdata: theta.map((t) => rumbo(t)),
+    hovertemplate: `del %{customdata} (%{theta}°): %{r:.2f} %<extra>${lab} km/h</extra>`,
+  }));
+  const hTxt = hsel === "day" ? " · de día" : hsel === "night" ? " · de noche" : "";
+  const layout = baseLayout(`${state.station.json.name} · rosa de vientos · ${perLabel(per)}${hTxt} · ${y1}–${y2}`);
+  layout.polar = {
+    bgcolor: TH.card, barmode: "stack", bargap: 0.08,
+    angularaxis: { direction: "clockwise", rotation: 90, tickvals: [0, 45, 90, 135, 180, 225, 270, 315],
+      ticktext: ["N", "NE", "E", "SE", "S", "SO", "O", "NO"], gridcolor: TH.grid, linecolor: TH.border },
+    radialaxis: { ticksuffix: " %", gridcolor: TH.grid, linecolor: TH.border, angle: 90, tickangle: 90 },
+  };
+  layout.legend = { orientation: "h", y: -0.1 };
+  layout.margin = { l: 40, r: 40, t: 60, b: 40 };
+  Plotly.newPlot("plot-ho-rosa", traces, layout, PLOTLY_CFG);
+
+  // dirección según la hora del día (brisas): % de las horas con viento de cada dirección
+  const z = byHour.map((row) => Array.from(row, (x, h) => (hourTot[h] >= 50 ? (x / hourTot[h]) * 100 : null)));
+  const hours = Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}h`);
+  const l2 = baseLayout(`Dirección del viento según la hora · ${perLabel(per)}`);
+  l2.xaxis.title = { text: "hora UTC" };
+  l2.yaxis.tickvals = [0, 45, 90, 135, 180, 225, 270, 315];
+  l2.yaxis.ticktext = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"];
+  l2.margin = { l: 50, r: 20, t: 60, b: 50 };
+  Plotly.newPlot("plot-ho-rosa-hora", [{
+    type: "heatmap", x: hours, y: theta, z, colorscale: WIND_SCALE, customdata: theta.map((t) => hours.map(() => rumbo(t))),
+    hovertemplate: "%{x} UTC · del %{customdata}: %{z:.1f} %<extra></extra>",
+    colorbar: { title: { text: "%", side: "right" }, thickness: 12, outlinewidth: 0 },
+  }], l2, PLOTLY_CFG);
+  $("ho-note").textContent = `${fmtN((calm / total) * 100, 1)} % de calmas (menos de 1 km/h)` +
+    (variable ? ` y ${fmtN((variable / total) * 100, 1)} % de viento variable` : "") +
+    `, que no salen en la rosa. Viento medio: ${fmtN(sumV / total, 0)} km/h. Dirección de la que viene el viento, en decenas de grado; ` +
+    `${total.toLocaleString("es-ES")} observaciones horarias. El mapa de la derecha usa todas las horas y muestra, para cada hora, el reparto de direcciones (útil para ver las brisas).`;
+}
+
+// ---------- Intensidad de la lluvia ----------
+
+function runHoLluvia(H) {
+  const P = H.data.p;
+  if (!P) { $("ho-note").textContent = "Esta estación no tiene datos horarios de precipitación."; return; }
+  const per = $("ho-per").value, months = hoMonths(per);
+  const fy = H.yr[H.first], ly = H.yr[H.last];
+  const Y = new Map();
+  for (let y = fy; y <= ly; y++) {
+    let pos = 0;
+    for (let m = 1; m <= 12; m++) if (!months || months.has(m)) pos += daysInMonth(y, m) * 24;
+    Y.set(y, { max: -1, at: -1, valid: 0, pos });
+  }
+  const top = [];
+  for (let i = H.first; i <= H.last; i++) {
+    if (months && !months.has(H.mo[i])) continue;
+    const x = P[i];
+    if (Number.isNaN(x)) continue;
+    const r = Y.get(H.yr[i]);
+    r.valid++;
+    if (x > r.max) { r.max = x; r.at = i; }
+    if (x > 0 && (top.length < 10 || x > top[top.length - 1].x)) {
+      top.push({ x, i });
+      top.sort((a, b) => b.x - a.x);
+      if (top.length > 10) top.pop();
+    }
+  }
+  const years = [], rx = [], when = [];
+  for (const [y, r] of Y) {
+    if (!r.pos || r.valid / r.pos < 0.8 || r.max < 0) continue;
+    years.push(y); rx.push(r.max);
+    when.push(`${H.dy[r.at]} ${MESES[H.mo[r.at]]} a las ${String(H.hr[r.at]).padStart(2, "0")} UTC`);
+  }
+  if (years.length < 3) { $("ho-note").textContent = `Hay muy pocos años con datos horarios de lluvia en ${perLabel(per)}.`; return; }
+  const traces = [{ x: years, y: rx, type: "bar", name: "máximo en una hora", marker: { color: VAR_COLORS.prec },
+    customdata: when, hovertemplate: "%{x}: %{y:.1f} mm<br>%{customdata}<extra></extra>" }];
+  const fit = ols(years, rx);
+  if (fit && years.length >= 10) {
+    traces.push({ x: [years[0], years[years.length - 1]], y: [fit.a + fit.b * years[0], fit.a + fit.b * years[years.length - 1]],
+      mode: "lines", name: `tendencia ${fit.b >= 0 ? "+" : "−"}${fmtN(Math.abs(fit.b * 10), 2)} mm/década`,
+      line: { color: TH.fg, width: 1.5, dash: "dash" }, hoverinfo: "skip" });
+  }
+  const layout = baseLayout(`${state.station.json.name} · lluvia máxima en una hora de cada año · ${perLabel(per)}`);
+  layout.yaxis.title = { text: "mm en una hora" };
+  layout.legend = { orientation: "h", y: -0.15 };
+  Plotly.newPlot("plot-ho-rx1h", traces, layout, PLOTLY_CFG);
+
+  // reparto por horas del día en los años elegidos
+  const [y1, y2] = hoYears(H);
+  const [i0, i1] = hoYearSpan(H, y1, y2);
+  const nAll = new Float64Array(24), nWet = new Float64Array(24), sWet = new Float64Array(24);
+  for (let i = i0; i <= i1; i++) {
+    if (months && !months.has(H.mo[i])) continue;
+    const x = P[i];
+    if (Number.isNaN(x)) continue;
+    const h = H.hr[i];
+    nAll[h]++;
+    if (x >= 0.1) { nWet[h]++; sWet[h] += x; }
+  }
+  const hours = Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}h`);
+  const l2 = baseLayout(`¿A qué hora llueve? · ${perLabel(per)} · ${y1}–${y2}`);
+  l2.xaxis.title = { text: "hora UTC (lluvia de la hora anterior)" };
+  l2.yaxis.title = { text: "% de horas con lluvia" };
+  l2.yaxis.rangemode = "tozero";
+  l2.yaxis2 = { ...l2.yaxis, title: { text: "mm/h" }, overlaying: "y", side: "right", showgrid: false };
+  l2.legend = { orientation: "h", y: -0.25 };
+  l2.margin = { l: 55, r: 60, t: 44, b: 60 };
+  Plotly.newPlot("plot-ho-lluvia-hora", [
+    { x: hours, y: hours.map((_, h) => (nAll[h] >= 50 ? (nWet[h] / nAll[h]) * 100 : null)), type: "bar", name: "frecuencia",
+      marker: { color: hexToRgba(VAR_COLORS.prec, 0.75) }, hovertemplate: "%{x} UTC: %{y:.1f} % de las horas<extra></extra>" },
+    { x: hours, y: hours.map((_, h) => (nWet[h] >= 20 ? sWet[h] / nWet[h] : null)), yaxis: "y2", mode: "lines+markers",
+      name: "intensidad media", line: { color: VAR_COLORS.tmin, width: 2 },
+      hovertemplate: "%{x} UTC: %{y:.2f} mm/h cuando llueve<extra></extra>" },
+  ], l2, PLOTLY_CFG);
+
+  // las horas más lluviosas de todo el registro
+  $("ho-top").querySelector("thead").innerHTML = "<tr><th>#</th><th>Día</th><th>Hora (UTC)</th><th>mm</th></tr>";
+  $("ho-top").querySelector("tbody").innerHTML = top.map((t, k) =>
+    `<tr><td>${k + 1}</td><td>${H.dy[t.i]} ${MESES[H.mo[t.i]]} ${H.yr[t.i]}</td>` +
+    `<td>${String((H.hr[t.i] + 23) % 24).padStart(2, "0")}–${String(H.hr[t.i]).padStart(2, "0")} h</td><td>${nf1(t.x)}</td></tr>`).join("");
+  $("ho-note").textContent = `Solo años con datos horarios de lluvia en al menos el 80 % de las horas de ${perLabel(per)}. ` +
+    "La clasificación usa todo el registro horario; la red horaria antigua tiene muchos huecos, así que los máximos de los primeros años pueden quedarse cortos.";
+}
+
+// ==========================================================
 // init
 // ==========================================================
 
@@ -4487,7 +5234,7 @@ Object.assign(TAB_RUNNERS, {
   indices: runIndices, rachas: runStreaks, comparador: runComparator,
   olas: runWaves, records: runRecords, periodos: runPeriodos, nacional: runNacional,
   distribucion: runDistribution, calendario: runCalendar, duelo: runDuel,
-  retorno: runRetorno, spi: runSPI, dia: runDia, ahora: runAhora,
+  retorno: runRetorno, spi: runSPI, dia: runDia, ahora: runAhora, horario: runHorario,
 });
 
 const QUICK_PICKS = [
@@ -4513,6 +5260,12 @@ function renderQuickPicks() {
 function bindControls() {
   $("pe-tipo").addEventListener("change", populatePeriodSubs);
   populatePeriodSubs();
+  // umbral por defecto de cada variable (antes del recálculo genérico)
+  $("ho-uvar").addEventListener("change", () => {
+    const [op, val] = HO_THR_DEFAULT[$("ho-uvar").value] || ["ge", 0];
+    $("ho-uop").value = op;
+    $("ho-uval").value = val;
+  });
   $("ra-var").addEventListener("change", () => {
     $("ra-unit").textContent = VAR_UNITS[$("ra-var").value];
   });
@@ -4523,7 +5276,7 @@ function bindControls() {
   }
   for (const name of Object.keys(TAB_RUNNERS)) {
     $(`panel-${name}`).querySelectorAll(".controls select, .controls input").forEach((el) => {
-      if (["du-search", "dia-date", "ah-hour", "ah-search", "ah-day"].includes(el.id)) return;
+      if (["du-search", "dia-date", "ah-hour", "ah-search", "ah-day", "ho-date"].includes(el.id)) return;
       el.addEventListener("change", () => {
         if (state.station || NO_STATION_TABS.has(name)) runPanel(name);
       });
@@ -4567,6 +5320,17 @@ function bindControls() {
   for (const id of ["rt-a1", "rt-a2", "rt-b1", "rt-b2"]) $(id).addEventListener("change", () => { state.rtTouched = true; });
   $("rt-var").addEventListener("change", () => { $("rt-val").value = ""; });
   $("dia-date").addEventListener("change", () => setDayDate($("dia-date").value));
+  $("ho-date").addEventListener("change", () => { if ($("ho-date").value) hoSetDate($("ho-date").value); });
+  $("ho-prev").addEventListener("click", () => hoShift(-1));
+  $("ho-next").addEventListener("click", () => hoShift(1));
+  $("ho-last").addEventListener("click", () => { if (state.hourly) hoSetDate(hoLastDate(state.hourly)); });
+  $("ho-view").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    state.hoView = b.dataset.view;
+    $("ho-view").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    runPanel("horario");
+  });
   $("ah-hour").addEventListener("input", () => { state.obsHourTouched = true; safeRun(runAhoraMap); });
   $("ah-play").addEventListener("click", () => {
     if (state.obsPlay) { stopObsPlay(); return; }
@@ -4658,7 +5422,7 @@ async function init() {
   bindKeys();
   populateIndices();
   try {
-    await loadIndex();
+    await Promise.all([loadIndex(), loadHourlyIndex()]);
   } catch {
     $("hero-badge").textContent = "No se pudo cargar data/index.json";
     return;
