@@ -4783,25 +4783,50 @@ function runHoDias(H) {
   // ---- banda climatológica de la temperatura: misma hora, ±7 días, período normal ----
   const [refA, refB] = getRef();
   const bLo = [], bMd = [], bHi = [];
+  // récord de la misma hora y ventana en TODA la serie, sin el año que se mira:
+  // si la temperatura pasa de ahí, es que bate lo visto en todos los demás años
+  const rHi = [], rLo = [], rHiY = [], rLoY = [];
+  const recY0 = H.yr[H.first], recY1 = H.yr[H.last];
   if (D.t) {
     for (let k = 0; k * 24 + i0 <= i1; k++) {
       const dd = new Date(d0 + k * MS_DAY);
       const pools = Array.from({ length: 24 }, () => []);
-      for (let y = refA; y <= refB; y++) {
+      const rec = Array.from({ length: 24 }, () => ({ hi: -Infinity, lo: Infinity, hiY: null, loY: null, ny: 0, last: null }));
+      for (let y = Math.min(refA, recY0); y <= Math.max(refB, recY1); y++) {
+        const inRef = y >= refA && y <= refB, inRec = y !== dd.getUTCFullYear();
         const base = Date.UTC(y, dd.getUTCMonth(), dd.getUTCDate());
         for (let o = -7; o <= 7; o++) {
           const j0 = hoIdx(H, base + o * MS_DAY);
           if (j0 < 0 || j0 + 23 >= H.n) continue;
-          for (let h = 0; h < 24; h++) { const x = D.t[j0 + h]; if (!Number.isNaN(x)) pools[h].push(x); }
+          for (let h = 0; h < 24; h++) {
+            const x = D.t[j0 + h];
+            if (Number.isNaN(x)) continue;
+            if (inRef) pools[h].push(x);
+            if (inRec) {
+              const q = rec[h];
+              if (q.last !== y) { q.last = y; q.ny++; }
+              if (x > q.hi) { q.hi = x; q.hiY = y; }
+              if (x < q.lo) { q.lo = x; q.loY = y; }
+            }
+          }
         }
       }
       for (let h = 0; h < 24 && k * 24 + h + i0 <= i1; h++) {
         const s = pools[h].sort((a, b) => a - b);
         const ok = s.length >= 60;
         bLo.push(ok ? quantile(s, 0.1) : null); bMd.push(ok ? quantile(s, 0.5) : null); bHi.push(ok ? quantile(s, 0.9) : null);
+        const q = rec[h], okR = q.ny >= 10;   // con menos de 10 años no se habla de récord
+        rHi.push(okR ? q.hi : null); rLo.push(okR ? q.lo : null); rHiY.push(q.hiY); rLoY.push(q.loY);
       }
     }
   }
+
+  const recHiK = [], recLoK = [];
+  idxs.forEach((i, k) => {
+    if (!D.t || Number.isNaN(D.t[i]) || rHi[k] == null) return;
+    if (D.t[i] > rHi[k]) recHiK.push(k);
+    else if (D.t[i] < rLo[k]) recLoK.push(k);
+  });
 
   const rows = [];
   if (has("t")) rows.push({ key: "t", h: 0.4 });
@@ -4843,8 +4868,18 @@ function runHoDias(H) {
         traces.push({ x: xs, y: bMd, yaxis: r.ya, mode: "lines", name: "mediana", line: { color: TH.muted, width: 1.2, dash: "dash" },
           hovertemplate: "normal %{y:.1f} °C<extra></extra>" });
       }
+      if (rHi.some((x) => x !== null)) {
+        traces.push({ x: xs, y: rHi, yaxis: r.ya, mode: "lines", name: "récord alto (otros años)", customdata: rHiY,
+          line: { color: hexToRgba(C.t, 0.75), width: 1.3, dash: "dot" }, hovertemplate: "récord alto %{y:.1f} °C (%{customdata})<extra></extra>" });
+        traces.push({ x: xs, y: rLo, yaxis: r.ya, mode: "lines", name: "récord bajo (otros años)", customdata: rLoY,
+          line: { color: hexToRgba(VAR_COLORS.tmin, 0.75), width: 1.3, dash: "dot" }, hovertemplate: "récord bajo %{y:.1f} °C (%{customdata})<extra></extra>" });
+      }
       traces.push({ x: xs, y: ser("t"), yaxis: r.ya, mode: span <= 3 ? "lines+markers" : "lines", name: "temperatura",
         line: { color: C.t, width: 2.2 }, marker: { size: 4 }, hovertemplate: "%{y:.1f} °C<extra></extra>" });
+      const kR = [...recHiK, ...recLoK];
+      if (kR.length) traces.push({ x: kR.map((k) => xs[k]), y: kR.map((k) => D.t[idxs[k]]), yaxis: r.ya, mode: "markers",
+        name: "hora de récord", marker: { symbol: "star", size: 11, color: kR.map((k) => (D.t[idxs[k]] > rHi[k] ? C.t : VAR_COLORS.tmin)),
+          line: { color: TH.fg, width: 0.8 } }, hovertemplate: "★ récord para esa hora y época<extra></extra>" });
       if (iTx !== null) layout.annotations.push({ x: hoTimeStr(hoMs(H, iTx), id, tz), y: D.t[iTx], yref: r.ya,
         text: `${nf1(D.t[iTx])}°`, showarrow: false, yshift: 14, font: { color: C.t } });
       if (iTn !== null) layout.annotations.push({ x: hoTimeStr(hoMs(H, iTn), id, tz), y: D.t[iTn], yref: r.ya,
@@ -4888,6 +4923,10 @@ function runHoDias(H) {
   Plotly.newPlot(div, traces, layout, PLOTLY_CFG);
   $("ho-note").textContent = `Valores horarios de la base de datos climatológica de AEMET (precipitación: lo caído en la hora anterior). ` +
     `La banda gris es el rango habitual (P10–P90) de la temperatura a esa hora en ${refA}–${refB}, con ±7 días.` +
+    (rHi.some((x) => x !== null) ? ` Las líneas de puntos son el valor más alto y más bajo registrado a esa hora (±7 días) en el resto de años de la serie (${recY0}–${recY1}). ` +
+      (recHiK.length || recLoK.length
+        ? `En estos días hay ${[recHiK.length && `${recHiK.length} h de récord cálido`, recLoK.length && `${recLoK.length} h de récord frío`].filter(Boolean).join(" y ")} (★).`
+        : "En estos días no se bate ninguno.") : "") +
     (H.recent ? " Los últimos días llegan con unos 4 días de retraso." : "");
 }
 
